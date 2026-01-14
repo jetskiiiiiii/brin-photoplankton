@@ -43,3 +43,84 @@ class PlanktonSegmentationModel(L.LightningModule):
         assert torch.all((mask == 0) | (mask == 1))
 
         logits_mask = self.forward(image)
+        loss = self.loss(logits_mask, mask)
+        
+        # Calculate IoU score
+        outputs = logits_mask.sigmoid()
+        outputs = (outputs > self.threshold).float()
+        true_positive, false_positive, false_negative, true_negative = smp.metrics.get_stats(outputs.long(), mask.long(), mode="binary")
+
+        return {
+            "loss": loss, 
+            "true_positive": true_positive,
+            "false_positive": false_positive,
+            "false_negative": false_negative,
+            "true_negative": true_negative,
+        }
+
+    def handle_epoch_end(self, outputs, stage):
+        mean_loss = torch.stack([x["loss"] for x in outputs]).mean()
+
+        true_positive = torch.cat([x["true_positive"] for x in outputs]).long()
+        false_positive = torch.cat([x["false_positive"] for x in outputs]).long()
+        false_negative = torch.cat([x["false_negative"] for x in outputs]).long()
+        true_negative = torch.cat([x["true_negative"] for x in outputs]).long()
+
+        dataset_iou = smp.metrics.iou_score(true_positive, false_positive, false_negative, true_negative, reduction="micro")
+        dataset_dice = smp.metrics.f1_score(true_positive, false_positive, false_negative, true_negative, reduction="micro")
+        metrics = {
+            f"{stage}_loss": mean_loss,
+            f"{stage}_iou": dataset_iou,
+            f"{stage}_f1_score": dataset_dice
+        }
+
+        self.log_dict(metrics, prog_bar=True)
+
+    def training_step(self, batch, batch_idx):
+        train_metrics = self.handle_batch(batch)
+        self.training_step_outputs.append(train_metrics)
+        return train_metrics
+
+    def on_train_epoch_end(self):
+        self.handle_epoch_end(self.training_step_outputs, "train")
+        self.training_step_outputs.clear()
+        return None
+
+    def validation_step(self, batch, batch_idx):
+        val_metrics = self.handle_batch(batch)
+        self.validation_step_outputs.append(val_metrics)
+        return val_metrics
+
+    def on_validation_epoch_end(self):
+        self.handle_epoch_end(self.validation_step_outputs, "validation")
+        self.validation_step_outputs.clear()
+        return None
+
+    def test_step(self, batch, batch_idx):
+        test_metrics = self.handle_batch(batch)
+        self.test_step_outputs.append(test_metrics)
+        return test_metrics
+
+    def on_test_epoch_end(self):
+        self.handle_epoch_end(self.test_step_outputs, "test")
+        self.test_step_outputs.clear()
+        return None
+
+    def configure_optimizers(self):
+        # TODO: Unsure of what to use here
+        optimizer = torch.optim.Adam(self.parameters(), lr=1e-4)
+        learning_rate_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=20)
+        return ([optimizer], [learning_rate_scheduler])
+
+    def predict_step(self, batch, batch_idx):
+        inputs = batch
+        #inputs, target, filename = batch
+        logits_mask = self.forward(inputs)
+
+        probability_mask = logits_mask.sigmoid()
+        final_binary_mask = (probability_mask > 0.5).float()
+        mask_2d = final_binary_mask.squeeze().cpu()
+        mask_array = mask_2d.numpy()
+        #print(mask_array[0][0])
+        return mask_array
+    
